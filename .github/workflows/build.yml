@@ -17,10 +17,10 @@ jobs:
           gradle-version: 8.10.2
       - name: Download Persian model
         run: |
-          mkdir -p app/src/main/assets
-          curl -L -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-fa-0.4.zip
-          unzip -q model.zip
-          mv vosk-model-small-fa-0.4 app/src/main/assets/model
+          mkdir -p app/src/main/assets modeltmp
+          curl -L -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-fa-0.42.zip
+          unzip -q model.zip -d modeltmp
+          mv modeltmp/* app/src/main/assets/model
           cat /proc/sys/kernel/random/uuid > app/src/main/assets/model/uuid
       - name: Build
         run: gradle assembleDebug
