@@ -2,146 +2,258 @@ package com.example.computer
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.RadialGradient
-import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
-import android.media.AudioManager
-import android.media.ToneGenerator
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.provider.MediaStore
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
-import android.view.WindowManager
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
-import org.vosk.android.StorageService
-import java.io.IOException
-import java.util.Locale
-import java.util.Random
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sin
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), AssistantBus.Listener {
 
-    private enum class State { OFF, SLEEPING, BUSY, AWAKE }
-
-    // کلمه بیدارباش (اینجا می‌شه عوضش کرد)
-    private val wakeWords = listOf("کامپیوتر", "کمپیوتر")
-    private val textOff = "میکروفون خاموشه. دکمه رو بزن."
-    private val textWait = "منتظر شنیدن «کامپیوتر» هستم…"
-
-    private val handler = Handler(Looper.getMainLooper())
-    private var state = State.OFF
-    private var model: Model? = null
-    private var recognizer: Recognizer? = null
-    private var speechService: SpeechService? = null
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-    private var tone: ToneGenerator? = null
+    private val match = ViewGroup.LayoutParams.MATCH_PARENT
+    private val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+    private val drawerWidth = 280
 
     private lateinit var snow: SnowView
     private lateinit var micButton: TextView
     private lateinit var statusView: TextView
     private lateinit var heardView: TextView
-
-    private val awakeTimeout = Runnable {
-        if (state == State.AWAKE) {
-            state = State.SLEEPING
-            setStatus(textWait)
-        }
-    }
-
-    private val listener = object : RecognitionListener {
-        override fun onPartialResult(hypothesis: String?) {
-            if (hypothesis == null) return
-            handleText(JSONObject(hypothesis).optString("partial"), false)
-        }
-
-        override fun onResult(hypothesis: String?) {
-            if (hypothesis == null) return
-            handleText(JSONObject(hypothesis).optString("text"), true)
-        }
-
-        override fun onFinalResult(hypothesis: String?) {}
-
-        override fun onError(exception: Exception?) {
-            setStatus("خطا: " + (exception?.message ?: ""))
-        }
-
-        override fun onTimeout() {}
-    }
+    private lateinit var logBox: LinearLayout
+    private lateinit var logScroll: ScrollView
+    private lateinit var input: EditText
+    private lateinit var drawer: LinearLayout
+    private lateinit var scrim: View
+    private lateinit var commands: Commands
+    private var drawerOpen = false
+    private var overlayAsked = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = 0xFF05080F.toInt()
         window.navigationBarColor = 0xFF05080F.toInt()
-
-        snow = SnowView(this)
-
-        micButton = TextView(this).apply {
-            text = "🎤"
-            textSize = 56f
-            gravity = Gravity.CENTER
-            setOnClickListener { toggleMic() }
-        }
-        statusView = TextView(this).apply {
-            textSize = 20f
-            setTextColor(0xFFE6F6FF.toInt())
-            gravity = Gravity.CENTER
-            setPadding(dp(24), 0, dp(24), 0)
-            translationY = dp(125).toFloat()
-        }
-        heardView = TextView(this).apply {
-            textSize = 14f
-            setTextColor(0xFF7FA6BF.toInt())
-            gravity = Gravity.CENTER
-            maxLines = 2
-            setPadding(dp(24), 0, dp(24), 0)
-            translationY = dp(190).toFloat()
-        }
-
-        val match = FrameLayout.LayoutParams.MATCH_PARENT
-        val wrap = FrameLayout.LayoutParams.WRAP_CONTENT
-        val root = FrameLayout(this)
-        root.addView(snow, FrameLayout.LayoutParams(match, match))
-        root.addView(micButton, FrameLayout.LayoutParams(dp(150), dp(150), Gravity.CENTER))
-        root.addView(statusView, FrameLayout.LayoutParams(match, wrap, Gravity.CENTER))
-        root.addView(heardView, FrameLayout.LayoutParams(match, wrap, Gravity.CENTER))
-        setContentView(root)
-
-        updateMicUi(false)
-        initTts()
-        loadModel()
+        commands = Commands(this)
+        buildUi()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-    private fun setStatus(s: String) {
-        statusView.text = s
+    private fun toast(s: String) {
+        Toast.makeText(this, s, Toast.LENGTH_LONG).show()
     }
 
-    private fun toast(s: String) {
-        Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    // ---------- ساختن صفحه ----------
+    private fun buildUi() {
+        val root = FrameLayout(this)
+        root.layoutDirection = View.LAYOUT_DIRECTION_RTL
+
+        snow = SnowView(this)
+        snow.glowY = dp(56 + 100).toFloat()
+        root.addView(snow, FrameLayout.LayoutParams(match, match))
+
+        val column = LinearLayout(this)
+        column.orientation = LinearLayout.VERTICAL
+        root.addView(column, FrameLayout.LayoutParams(match, match))
+
+        // نوار بالا
+        val topBar = FrameLayout(this)
+        column.addView(topBar, LinearLayout.LayoutParams(match, dp(56)))
+        val title = TextView(this)
+        title.text = "کامپیوتر"
+        title.textSize = 20f
+        title.setTextColor(0xFFE6F6FF.toInt())
+        title.gravity = Gravity.CENTER
+        topBar.addView(title, FrameLayout.LayoutParams(match, match))
+        val menuBtn = TextView(this)
+        menuBtn.text = "☰"
+        menuBtn.textSize = 26f
+        menuBtn.setTextColor(0xFFE6F6FF.toInt())
+        menuBtn.gravity = Gravity.CENTER
+        menuBtn.setOnClickListener { toggleDrawer() }
+        topBar.addView(menuBtn, FrameLayout.LayoutParams(dp(56), match, Gravity.RIGHT))
+
+        // دکمه‌ی میکروفون
+        val micArea = FrameLayout(this)
+        column.addView(micArea, LinearLayout.LayoutParams(match, dp(200)))
+        micButton = TextView(this)
+        micButton.text = "🎤"
+        micButton.textSize = 46f
+        micButton.gravity = Gravity.CENTER
+        micButton.setOnClickListener { toggleMic() }
+        micArea.addView(micButton, FrameLayout.LayoutParams(dp(130), dp(130), Gravity.CENTER))
+
+        // وضعیت و آخرین چیزی که شنیده
+        statusView = TextView(this)
+        statusView.textSize = 18f
+        statusView.setTextColor(0xFFE6F6FF.toInt())
+        statusView.gravity = Gravity.CENTER
+        statusView.setPadding(dp(20), 0, dp(20), 0)
+        column.addView(statusView, LinearLayout.LayoutParams(match, wrap))
+
+        heardView = TextView(this)
+        heardView.textSize = 13f
+        heardView.setTextColor(0xFF7FA6BF.toInt())
+        heardView.gravity = Gravity.CENTER
+        heardView.maxLines = 2
+        heardView.setPadding(dp(20), dp(4), dp(20), 0)
+        column.addView(heardView, LinearLayout.LayoutParams(match, wrap))
+
+        // گفتگو
+        logBox = LinearLayout(this)
+        logBox.orientation = LinearLayout.VERTICAL
+        logBox.setPadding(dp(14), dp(8), dp(14), dp(8))
+        logScroll = ScrollView(this)
+        logScroll.addView(logBox, FrameLayout.LayoutParams(match, wrap))
+        column.addView(logScroll, LinearLayout.LayoutParams(match, 0, 1f))
+
+        // نوار تایپ دستور
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.setPadding(dp(10), dp(8), dp(10), dp(10))
+
+        input = EditText(this)
+        input.hint = "دستور بنویس…"
+        input.setHintTextColor(0xFF5E7A90.toInt())
+        input.setTextColor(0xFFFFFFFF.toInt())
+        input.textSize = 16f
+        input.setSingleLine(true)
+        input.imeOptions = EditorInfo.IME_ACTION_SEND
+        input.setPadding(dp(16), dp(10), dp(16), dp(10))
+        val inputBg = GradientDrawable()
+        inputBg.cornerRadius = dp(24).toFloat()
+        inputBg.setColor(0xFF111B28.toInt())
+        inputBg.setStroke(dp(1), 0xFF2B3A4D.toInt())
+        input.background = inputBg
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendTyped()
+                true
+            } else {
+                false
+            }
+        }
+        bar.addView(input, LinearLayout.LayoutParams(0, wrap, 1f))
+
+        val send = TextView(this)
+        send.text = "➤"
+        send.textSize = 22f
+        send.gravity = Gravity.CENTER
+        send.rotation = 180f
+        send.setTextColor(0xFF9BE3FF.toInt())
+        val sendBg = GradientDrawable()
+        sendBg.shape = GradientDrawable.OVAL
+        sendBg.setColor(0xFF111B28.toInt())
+        sendBg.setStroke(dp(1), 0xFF2B3A4D.toInt())
+        send.background = sendBg
+        send.setOnClickListener { sendTyped() }
+        val sendLp = LinearLayout.LayoutParams(dp(48), dp(48))
+        sendLp.marginStart = dp(8)
+        bar.addView(send, sendLp)
+        column.addView(bar, LinearLayout.LayoutParams(match, wrap))
+
+        // منوی کنار صفحه
+        scrim = View(this)
+        scrim.setBackgroundColor(0x99000000.toInt())
+        scrim.visibility = View.GONE
+        scrim.setOnClickListener { closeDrawer() }
+        root.addView(scrim, FrameLayout.LayoutParams(match, match))
+
+        drawer = LinearLayout(this)
+        drawer.orientation = LinearLayout.VERTICAL
+        drawer.setBackgroundColor(0xFF0B121C.toInt())
+        drawer.setPadding(dp(8), dp(48), dp(8), dp(16))
+        drawer.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        addDrawerItem("📋  لیست دستورها") { showCommands() }
+        addDrawerItem("🪟  مجوز نمایش روی برنامه‌های دیگر") { openOverlaySettings() }
+        addDrawerItem("🔋  باتری: بدون محدودیت") { openBatterySettings() }
+        addDrawerItem("⏹  خاموش کردن دستیار") { stopAssistant() }
+        addDrawerItem("🧹  پاک کردن گفتگو") { clearLog() }
+        root.addView(drawer, FrameLayout.LayoutParams(dp(drawerWidth), match, Gravity.RIGHT))
+        drawer.translationX = dp(drawerWidth).toFloat()
+
+        setContentView(root)
+    }
+
+    private fun addDrawerItem(label: String, action: () -> Unit) {
+        val tv = TextView(this)
+        tv.text = label
+        tv.textSize = 16f
+        tv.setTextColor(0xFFE6F6FF.toInt())
+        tv.setPadding(dp(16), dp(14), dp(16), dp(14))
+        tv.setOnClickListener {
+            closeDrawer()
+            action()
+        }
+        drawer.addView(tv, LinearLayout.LayoutParams(match, wrap))
+    }
+
+    private fun toggleDrawer() {
+        if (drawerOpen) closeDrawer() else openDrawer()
+    }
+
+    private fun openDrawer() {
+        drawerOpen = true
+        scrim.visibility = View.VISIBLE
+        drawer.animate().translationX(0f).setDuration(200).start()
+    }
+
+    private fun closeDrawer() {
+        drawerOpen = false
+        scrim.visibility = View.GONE
+        drawer.animate().translationX(dp(drawerWidth).toFloat()).setDuration(200).start()
+    }
+
+    override fun onBackPressed() {
+        if (drawerOpen) closeDrawer() else super.onBackPressed()
+    }
+
+    // ---------- چرخه‌ی عمر ----------
+    override fun onResume() {
+        super.onResume()
+        AssistantBus.listener = this
+        updateMicUi(AssistantBus.running)
+        statusView.text = AssistantBus.status
+        heardView.text = ""
+        rebuildLog()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        AssistantBus.listener = null
+    }
+
+    // ---------- گوش دادن به سرویس ----------
+    override fun onRunning(running: Boolean) {
+        updateMicUi(running)
+    }
+
+    override fun onStatus(text: String) {
+        statusView.text = text
+    }
+
+    override fun onHeard(text: String) {
+        heardView.text = text
+    }
+
+    override fun onFlash() {
+        snow.flash()
+    }
+
+    override fun onLog(user: Boolean, text: String) {
+        addBubble(user, text)
     }
 
     private fun updateMicUi(on: Boolean) {
@@ -154,308 +266,143 @@ class MainActivity : Activity() {
         snow.setActive(on)
     }
 
-    private fun loadModel() {
-        setStatus("در حال آماده‌سازی مدل صدا… (بار اول چند ثانیه طول می‌کشه)")
-        StorageService.unpack(this, "model", "model",
-            { m: Model ->
-                runOnUiThread {
-                    model = m
-                    setStatus(textOff)
-                }
-            },
-            { e: IOException ->
-                runOnUiThread { setStatus("خطا در بارگذاری مدل: " + e.message) }
-            })
+    // ---------- گفتگو ----------
+    private fun addBubble(user: Boolean, msg: String) {
+        val tv = TextView(this)
+        tv.text = msg
+        tv.textSize = 15f
+        tv.setTextColor(if (user) 0xFFFFFFFF.toInt() else 0xFFD6EEFF.toInt())
+        tv.setPadding(dp(14), dp(9), dp(14), dp(9))
+        tv.maxWidth = (resources.displayMetrics.widthPixels * 0.8f).toInt()
+        val bg = GradientDrawable()
+        bg.cornerRadius = dp(16).toFloat()
+        bg.setColor(if (user) 0xFF1E6FA8.toInt() else 0xFF142233.toInt())
+        tv.background = bg
+        val lp = LinearLayout.LayoutParams(wrap, wrap)
+        lp.topMargin = dp(6)
+        lp.gravity = if (user) Gravity.RIGHT else Gravity.LEFT
+        logBox.addView(tv, lp)
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
-    private fun initTts() {
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val r = tts?.setLanguage(Locale.forLanguageTag("fa")) ?: TextToSpeech.LANG_NOT_SUPPORTED
-                ttsReady = r >= TextToSpeech.LANG_AVAILABLE
-            }
-        }
+    private fun rebuildLog() {
+        logBox.removeAllViews()
+        for (item in AssistantBus.history) addBubble(item.first, item.second)
     }
 
-    private fun toggleMic() {
-        if (model == null) {
-            toast("مدل صدا هنوز آماده نیست")
+    private fun clearLog() {
+        AssistantBus.history.clear()
+        logBox.removeAllViews()
+    }
+
+    private fun sendTyped() {
+        val text = input.text.toString().trim()
+        if (text.isEmpty()) return
+        input.setText("")
+        AssistantBus.addLog(true, text)
+        val c = Commands.compact(text)
+        if (c.contains("خاموششو") || c.contains("خاموشبشو")) {
+            stopAssistant()
+            AssistantBus.addLog(false, "خاموش شدم")
             return
         }
-        if (state == State.OFF) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-                return
-            }
-            startMic()
-        } else {
-            stopMic()
+        val res = commands.plan(text)
+        if (res == null) {
+            AssistantBus.addLog(false, "نفهمیدم. توی منو لیست دستورها رو ببین.")
+            return
         }
+        AssistantBus.addLog(false, res.reply)
+        try {
+            res.action?.invoke()
+        } catch (e: Exception) {
+        }
+    }
+
+    // ---------- میکروفون و سرویس ----------
+    private fun toggleMic() {
+        if (AssistantBus.running) {
+            stopAssistant()
+            return
+        }
+        val perms = ArrayList<String>()
+        perms.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) perms.add("android.permission.POST_NOTIFICATIONS")
+        perms.add(Manifest.permission.READ_CONTACTS)
+        perms.add(Manifest.permission.CALL_PHONE)
+        val need = ArrayList<String>()
+        for (p in perms) {
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p)
+        }
+        if (need.isNotEmpty()) {
+            requestPermissions(need.toTypedArray(), 7)
+            return
+        }
+        startListening()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            startMic()
-        }
-    }
-
-    private fun startMic() {
-        val m = model ?: return
-        try {
-            val rec = Recognizer(m, 16000.0f)
-            recognizer = rec
-            val svc = SpeechService(rec, 16000.0f)
-            speechService = svc
-            svc.startListening(listener)
-            state = State.SLEEPING
-            updateMicUi(true)
-            setStatus(textWait)
-            heardView.text = ""
-        } catch (e: Exception) {
-            toast("نشد میکروفون رو روشن کنم: " + e.message)
-        }
-    }
-
-    private fun stopMic() {
-        handler.removeCallbacksAndMessages(null)
-        state = State.OFF
-        try {
-            speechService?.stop()
-            speechService?.shutdown()
-        } catch (e: Exception) {
-        }
-        speechService = null
-        try {
-            recognizer?.close()
-        } catch (e: Exception) {
-        }
-        recognizer = null
-        updateMicUi(false)
-        setStatus(textOff)
-    }
-
-    // حذف فاصله‌ها و یکسان‌سازی حروف فارسی/عربی
-    private fun norm(s: String): String {
-        return s.replace("\u200c", "").replace(" ", "")
-            .replace("ي", "ی").replace("ك", "ک")
-            .replace("آ", "ا").replace("ة", "ه")
-    }
-
-    private fun wakeEnd(t: String): Int {
-        for (w in wakeWords) {
-            val i = t.indexOf(w)
-            if (i >= 0) return i + w.length
-        }
-        return -1
-    }
-
-    private fun handleText(raw: String, isFinal: Boolean) {
-        if (raw.isBlank() || state == State.OFF) return
-        heardView.text = "شنیده‌شده: " + raw
-        if (!isFinal || state == State.BUSY) return
-
-        val t = norm(raw)
-        if (state == State.SLEEPING) {
-            val e = wakeEnd(t)
-            if (e < 0) return
-            val after = t.substring(e)
-            if (after.isNotEmpty() && runCommand(after)) {
-                commandDone()
+        if (requestCode == 7) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                startListening()
             } else {
-                wake()
-            }
-        } else if (state == State.AWAKE) {
-            if (runCommand(t)) {
-                commandDone()
-            } else {
-                setStatus("نفهمیدم، دوباره بگو…")
+                toast("بدون مجوز میکروفون نمی‌تونم کار کنم")
             }
         }
     }
 
-    private fun commandDone() {
-        handler.removeCallbacks(awakeTimeout)
-        state = State.SLEEPING
-        snow.flash()
-        setStatus("انجام شد ✓")
-        handler.postDelayed({
-            if (state == State.SLEEPING) setStatus(textWait)
-        }, 2000)
+    private fun startListening() {
+        askOverlayIfNeeded()
+        startForegroundService(Intent(this, AssistantService::class.java).setAction(AssistantService.ACTION_START))
     }
 
-    private fun wake() {
-        state = State.BUSY
-        snow.flash()
-        setStatus("بله قربان…")
-        speak("بله قربان") {
-            if (state == State.BUSY) {
-                speechService?.reset()
-                speechService?.setPause(false)
-                state = State.AWAKE
-                setStatus("دستورتو بگو…")
-                handler.postDelayed(awakeTimeout, 8000)
-            }
-        }
+    private fun stopAssistant() {
+        startService(Intent(this, AssistantService::class.java).setAction(AssistantService.ACTION_STOP))
     }
 
-    private fun speak(text: String, onDone: () -> Unit) {
-        speechService?.setPause(true)
-        val engine = tts
-        if (ttsReady && engine != null) {
-            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) {
-                    handler.post { onDone() }
-                }
-                override fun onError(utteranceId: String?) {
-                    handler.post { onDone() }
-                }
-            })
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u" + System.nanoTime())
-        } else {
-            // اگه صدای فارسی نصب نبود، یه بوق کوتاه
-            if (tone == null) tone = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
-            tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 200)
-            handler.postDelayed({ onDone() }, 700)
-        }
+    // ---------- مجوزها و تنظیمات ----------
+    private fun askOverlayIfNeeded() {
+        if (Settings.canDrawOverlays(this) || overlayAsked) return
+        overlayAsked = true
+        AlertDialog.Builder(this)
+            .setTitle("یه مجوز مهم")
+            .setMessage("برای اینکه وقتی برنامه توی پس‌زمینه‌ست بتونه واتساپ و بقیه رو باز کنه و پنل پایین صفحه رو نشون بده، باید مجوز «نمایش روی برنامه‌های دیگر» رو روشن کنی. توی صفحه‌ی بعد Computer رو پیدا و روشن کن.")
+            .setPositiveButton("باز کن") { _, _ -> openOverlaySettings() }
+            .setNegativeButton("بعداً", null)
+            .show()
     }
 
-    // جدول دستورها
-    private fun runCommand(t: String): Boolean {
-        return when {
-            t.contains("واتساپ") || t.contains("واتسپ") -> {
-                openApp("com.whatsapp", "واتساپ")
-                true
-            }
-            t.contains("دوربین") -> {
-                try {
-                    startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
-                } catch (e: Exception) {
-                    toast("دوربین باز نشد")
-                }
-                true
-            }
-            t.contains("چراغقوه") || t.contains("فلش") -> {
-                setTorch(!t.contains("خاموش"))
-                true
-            }
-            else -> false
-        }
-    }
-
-    private fun openApp(pkg: String, name: String) {
-        val i = packageManager.getLaunchIntentForPackage(pkg)
-        if (i != null) startActivity(i) else toast(name + " نصب نیست")
-    }
-
-    private fun setTorch(on: Boolean) {
+    private fun openOverlaySettings() {
         try {
-            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val id = cm.cameraIdList.firstOrNull {
-                cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            }
-            if (id != null) cm.setTorchMode(id, on) else toast("چراغ قوه پیدا نشد")
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName)))
         } catch (e: Exception) {
-            toast("خطا در چراغ قوه")
+            toast("نشد صفحه‌ی تنظیمات رو باز کنم")
         }
     }
 
-    override fun onStop() {
-        super.onStop()
-        if (state != State.OFF) stopMic()
-    }
-
-    override fun onDestroy() {
-        if (state != State.OFF) stopMic()
-        tts?.shutdown()
-        model?.close()
-        super.onDestroy()
-    }
-}
-
-class SnowView(context: Context) : View(context) {
-
-    private class Flake(
-        var x: Float, var y: Float, val r: Float, val speed: Float,
-        val sway: Float, val freq: Float, val phase: Float, val alpha: Float
-    )
-
-    private val flakes = ArrayList<Flake>()
-    private val rnd = Random()
-    private val density = resources.displayMetrics.density
-    private val flakePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var level = 0f
-    private var target = 0f
-    private var burst = 0f
-    private var time = 0f
-    private var last = 0L
-
-    fun setActive(on: Boolean) {
-        target = if (on) 1f else 0f
-    }
-
-    fun flash() {
-        burst = 1f
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        flakes.clear()
-        repeat(70) {
-            flakes.add(
-                Flake(
-                    rnd.nextFloat() * w,
-                    rnd.nextFloat() * h,
-                    (1f + rnd.nextFloat() * 2.2f) * density,
-                    (14f + rnd.nextFloat() * 30f) * density,
-                    (8f + rnd.nextFloat() * 18f) * density,
-                    0.4f + rnd.nextFloat() * 0.9f,
-                    rnd.nextFloat() * 6.28f,
-                    0.35f + rnd.nextFloat() * 0.65f
-                )
-            )
+    private fun openBatterySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName)))
+            toast("توی این صفحه: باتری ← بدون محدودیت")
+        } catch (e: Exception) {
+            toast("نشد صفحه‌ی تنظیمات رو باز کنم")
         }
     }
 
-    override fun onDraw(canvas: Canvas) {
-        val now = System.nanoTime()
-        val dt = if (last == 0L) 0.016f else min(0.05f, (now - last) / 1_000_000_000f)
-        last = now
-        time += dt
-        level += (target - level) * min(1f, dt * 3f)
-        burst = max(0f, burst - dt * 1.4f)
-
-        canvas.drawColor(0xFF05080F.toInt())
-
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val cx = w / 2f
-        val cy = h / 2f
-        val pulse = 0.5f + 0.5f * sin(time * 2.4f)
-        val radius = min(w, h) * (0.45f + 0.10f * level + 0.05f * level * pulse + 0.10f * burst)
-        val a = (50 + 110 * level + 70 * burst + 25 * level * pulse).toInt().coerceIn(0, 255)
-        glowPaint.shader = RadialGradient(
-            cx, cy, radius,
-            intArrayOf(Color.argb(a, 90, 200, 255), Color.argb(0, 90, 200, 255)),
-            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, radius, glowPaint)
-
-        val speedMul = 0.35f + 0.9f * level + 1.2f * burst
-        for (f in flakes) {
-            f.y += f.speed * speedMul * dt
-            f.x += sin(time * f.freq + f.phase) * f.sway * dt * (0.5f + level)
-            if (f.y > h + f.r) {
-                f.y = -f.r
-                f.x = rnd.nextFloat() * w
-            }
-            if (f.x < -f.r) f.x = w + f.r else if (f.x > w + f.r) f.x = -f.r
-            val fa = (255 * f.alpha * (0.4f + 0.6f * level)).toInt().coerceIn(0, 255)
-            flakePaint.color = Color.argb(fa, 255, 255, 255)
-            canvas.drawCircle(f.x, f.y, f.r, flakePaint)
-        }
-        postInvalidateOnAnimation()
+    private fun showCommands() {
+        val msg = "جریان کار: «کامپیوتر» ← «بله قربان» ← بعد دستورت\n\n" +
+            "• واتساپ رو باز کن (هر برنامه‌ای)\n" +
+            "• زنگ بزن به علی\n" +
+            "• وای‌فای / بلوتوث / اینترنت / هات‌اسپات / روشنایی / حالت پرواز / لوکیشن\n" +
+            "• ساعت چنده / شارژ باتری\n" +
+            "• چراغ قوه رو روشن (یا خاموش) کن\n" +
+            "• صدا رو زیاد (یا کم) کن\n" +
+            "• خاموش شو\n\n" +
+            "همین دستورها رو می‌تونی توی نوار پایین هم تایپ کنی."
+        AlertDialog.Builder(this)
+            .setTitle("دستورها")
+            .setMessage(msg)
+            .setPositiveButton("باشه", null)
+            .show()
     }
 }
