@@ -46,8 +46,13 @@ object AssistantBus {
     }
 
     var listener: Listener? = null
+
+    @set:JvmName("assignRunning")
     var running = false
+
+    @set:JvmName("assignStatus")
     var status = "میکروفون خاموشه. دکمه رو بزن."
+
     val history = ArrayList<Pair<Boolean, String>>()
 
     fun setRunning(v: Boolean) {
